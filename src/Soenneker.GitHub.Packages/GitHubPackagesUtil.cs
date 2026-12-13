@@ -48,7 +48,8 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
             if (packages is null || packages.Count == 0)
                 break;
 
-            _logger.LogDebug("Found {Count} packages", packages?.Count ?? 0);
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Found {Count} packages", packages?.Count ?? 0);
 
             if (packages != null)
             {
@@ -98,7 +99,8 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
             if (versions.Count > 0)
             {
-                _logger.LogDebug("Found {Count} versions to delete", versions.Count);
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug("Found {Count} versions to delete", versions.Count);
                 var failures = new List<Exception>();
 
                 foreach (PackageVersion version in versions)
@@ -110,7 +112,8 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
                             await client.Users[owner].Packages[packageTypePath][packageName].Versions[version.Id.Value]
                                 .DeleteAsync(cancellationToken: cancellationToken)
                                 .NoSync();
-                            _logger.LogDebug("Deleted version {VersionId} of package {PackageName}", version.Id.Value, packageName);
+                            if (_logger.IsEnabled(LogLevel.Debug))
+                                _logger.LogDebug("Deleted version {VersionId} of package {PackageName}", version.Id.Value, packageName);
                         }
                         catch (Exception versionEx)
                         {

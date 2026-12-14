@@ -32,13 +32,13 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
-        var result = new List<Package>();
+        List<Package>? result = null;
         var page = 1;
 
+        var endpoint = client.Users[owner].Packages;
         while (true)
         {
-            List<Package>? packages = await client.Users[owner]
-                                                  .Packages.GetAsync(requestConfiguration =>
+            List<Package>? packages = await endpoint.GetAsync(requestConfiguration =>
                                                   {
                                                       requestConfiguration.QueryParameters.PackageType = (PackagesListPackagesForUserPackageTypeParameter) packageType;
                                                       requestConfiguration.QueryParameters.Page = page;
@@ -53,7 +53,8 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
             if (packages != null)
             {
-                result.AddRange(packages);
+                if (result == null) result = packages;
+                else result.AddRange(packages);
             }
 
             if (packages?.Count < _maximumPerPage)
@@ -62,7 +63,7 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
             page++;
         }
 
-        return result;
+        return result ?? [];
     }
 
     public async ValueTask DeleteAllVersions(string owner, string packageName, PackagePackageType packageType, CancellationToken cancellationToken = default)

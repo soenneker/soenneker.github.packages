@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Users.Item.Packages;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Packages.Abstract;
 
@@ -28,7 +30,7 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
     public async ValueTask<List<Package>> GetAllForUser(string owner, PackagePackageType packageType, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Getting all packages for owner ({owner})...", owner);
+        GitHubPackagesLog.List(_logger, owner, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
 
@@ -36,28 +38,26 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
         var page = 1;
 
         var endpoint = client.Users[owner].Packages;
+        Action<RequestConfiguration<PackagesRequestBuilder.PackagesRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.PackageType = (PackagesListPackagesForUserPackageTypeParameter) packageType;
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = _maximumPerPage;
+        };
+
         while (true)
         {
-            List<Package>? packages = await endpoint.GetAsync(requestConfiguration =>
-                                                  {
-                                                      requestConfiguration.QueryParameters.PackageType = (PackagesListPackagesForUserPackageTypeParameter) packageType;
-                                                      requestConfiguration.QueryParameters.Page = page;
-                                                      requestConfiguration.QueryParameters.PerPage = _maximumPerPage;
-                                                  }, cancellationToken).NoSync();
+            List<Package>? packages = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (packages is null || packages.Count == 0)
                 break;
 
-            if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Found {Count} packages", packages?.Count ?? 0);
+            GitHubPackagesLog.Count(_logger, packages.Count, null);
 
-            if (packages != null)
-            {
-                if (result == null) result = packages;
-                else result.AddRange(packages);
-            }
+            if (result == null) result = packages;
+            else result.AddRange(packages);
 
-            if (packages?.Count < _maximumPerPage)
+            if (packages.Count < _maximumPerPage)
                 break;
 
             page++;
@@ -68,21 +68,23 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
     public async ValueTask DeleteAllVersions(string owner, string packageName, PackagePackageType packageType, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Deleting package ({packageName}) for owner ({owner})...", packageName, owner);
+        GitHubPackagesLog.DeleteVersions(_logger, packageName, owner, null);
 
         try
         {
             GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
             string packageTypePath = packageType.ToString().ToLowerInvariantFast();
-            var versions = new List<PackageVersion>();
+            // Finish pagination before deleting anything, retaining only the IDs.
+            List<long>? versionIds = null;
+            int versionCount = 0;
+            var endpoint = client.Users[owner].Packages[packageTypePath][packageName].Versions;
+            string versionsPrefix = $"https://api.github.com/users/{Uri.EscapeDataString(owner)}/packages/{packageTypePath}/{Uri.EscapeDataString(packageName)}/versions?page=";
             var page = 1;
 
             while (true)
             {
-                string versionsUrl = $"https://api.github.com/users/{Uri.EscapeDataString(owner)}/packages/{packageTypePath}/" +
-                                     $"{Uri.EscapeDataString(packageName)}/versions?page={page}&per_page={_maximumPerPage}";
-
-                List<PackageVersion>? pageVersions = await client.Users[owner].Packages[packageTypePath][packageName].Versions
+                string versionsUrl = $"{versionsPrefix}{page}&per_page={_maximumPerPage}";
+                List<PackageVersion>? pageVersions = await endpoint
                     .WithUrl(versionsUrl)
                     .GetAsync(cancellationToken: cancellationToken)
                     .NoSync();
@@ -90,7 +92,13 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
                 if (pageVersions == null || pageVersions.Count == 0)
                     break;
 
-                versions.AddRange(pageVersions);
+                versionCount += pageVersions.Count;
+                versionIds ??= new List<long>(pageVersions.Count);
+                foreach (PackageVersion version in pageVersions)
+                {
+                    if (version.Id is long id)
+                        versionIds.Add(id);
+                }
 
                 if (pageVersions.Count < _maximumPerPage)
                     break;
@@ -98,40 +106,35 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
                 page++;
             }
 
-            if (versions.Count > 0)
+            if (versionIds is not null)
             {
-                if (_logger.IsEnabled(LogLevel.Debug))
-                    _logger.LogDebug("Found {Count} versions to delete", versions.Count);
-                var failures = new List<Exception>();
+                GitHubPackagesLog.VersionCount(_logger, versionCount, null);
+                List<Exception>? failures = null;
 
-                foreach (PackageVersion version in versions)
+                foreach (long id in versionIds)
                 {
-                    if (version.Id.HasValue)
+                    try
                     {
-                        try
-                        {
-                            await client.Users[owner].Packages[packageTypePath][packageName].Versions[version.Id.Value]
-                                .DeleteAsync(cancellationToken: cancellationToken)
-                                .NoSync();
-                            if (_logger.IsEnabled(LogLevel.Debug))
-                                _logger.LogDebug("Deleted version {VersionId} of package {PackageName}", version.Id.Value, packageName);
-                        }
-                        catch (Exception versionEx)
-                        {
-                            _logger.LogWarning(versionEx, "Failed to delete version {VersionId} of package {PackageName}", version.Id.Value, packageName);
-                            failures.Add(versionEx);
-                        }
+                        await endpoint[id]
+                            .DeleteAsync(cancellationToken: cancellationToken)
+                            .NoSync();
+                        GitHubPackagesLog.VersionDeleted(_logger, id, packageName, null);
+                    }
+                    catch (Exception versionEx)
+                    {
+                        _logger.LogWarning(versionEx, "Failed to delete version {VersionId} of package {PackageName}", id, packageName);
+                        (failures ??= []).Add(versionEx);
                     }
                 }
 
-                if (failures.Count > 0)
+                if (failures is not null)
                     throw new AggregateException($"Failed to delete {failures.Count} version(s) of package {packageName}.", failures);
 
-                _logger.LogInformation("Deleted all versions of package {PackageName}", packageName);
+                GitHubPackagesLog.VersionsDeleted(_logger, packageName, null);
             }
             else
             {
-                _logger.LogInformation("No versions found for package {PackageName}", packageName);
+                GitHubPackagesLog.NoVersions(_logger, packageName, null);
             }
         }
         catch (Exception ex)
@@ -143,15 +146,15 @@ public sealed class GitHubPackagesUtil : IGitHubPackagesUtil
 
     public async ValueTask Delete(string owner, string packageName, PackagePackageType packageType, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Deleting entire package ({packageName}) for owner ({owner})...", packageName, owner);
+        GitHubPackagesLog.Delete(_logger, packageName, owner, null);
 
         try
         {
             GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
             string packageTypePath = packageType.ToString().ToLowerInvariantFast();
             await client.Users[owner].Packages[packageTypePath][packageName].DeleteAsync(cancellationToken: cancellationToken).NoSync();
-            
-            _logger.LogInformation("Successfully deleted entire package {PackageName}", packageName);
+
+            GitHubPackagesLog.Deleted(_logger, packageName, null);
         }
         catch (Exception ex)
         {
